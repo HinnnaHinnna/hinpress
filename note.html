@@ -998,7 +998,8 @@
     };
 
     const OWNER_EMAIL = "hinnahinna3939@gmail.com";
-    const OWNER_UID = "";
+    // Firestore 규칙의 관리자 UID와 반드시 일치해야 한다.
+    const OWNER_UID = "HW7XBUxK1dX7CpN7TOtjIus0B2F3";
 
     const app = initializeApp(firebaseConfig);
     const auth = getAuth(app);
@@ -1014,7 +1015,7 @@
     const chipWrap = document.getElementById("category-chips");
 
     let pages = [];
-    let revisions = {};
+    let revisions = Object.create(null);
     let pagesReady = false;
     let currentFilter = "all";
     let sideQuery = "";
@@ -1023,6 +1024,9 @@
     let currentUser = null;
     let unsubscribePages = null;
     let hasAttemptedSeed = false;
+    // 로그인 상태가 바뀌면 이전 계정의 비동기 응답을 무시하기 위한 번호.
+    let authGeneration = 0;
+    let routeGeneration = 0;
 
 
     function ownerEmailNormalized() {
@@ -1030,11 +1034,8 @@
     }
 
     function isOwnerUser(user) {
-      if (!user) return false;
-      const email = String(user.email || "").trim().toLowerCase();
-      if (OWNER_UID && user.uid === OWNER_UID) return true;
-      if (ownerEmailNormalized() && email === ownerEmailNormalized()) return true;
-      return false;
+      // 이메일은 작성자 표시용으로만 사용한다. 권한은 UID로만 판정한다.
+      return !!user && user.uid === OWNER_UID;
     }
 
     function getActorLabel() {
@@ -1049,7 +1050,8 @@
     }
 
     function getVisibility(page) {
-      return page?.visibility === "private" ? "private" : "public";
+      // 명시적으로 public인 문서만 공개한다. 누락/오타/기타 값은 비공개.
+      return page?.visibility === "public" ? "public" : "private";
     }
 
     function canReadPage(page) {
@@ -1079,7 +1081,7 @@
         updatedAt: Number(data?.updatedAt || data?.createdAt || 0),
         updatedBy: data?.updatedBy || "",
         aliases: Array.isArray(data?.aliases) ? data.aliases : [],
-        visibility: data?.visibility === "private" ? "private" : "public"
+        visibility: getVisibility(data)
       };
     }
 
@@ -1135,7 +1137,7 @@
             updatedAt: now,
             updatedBy: getActorLabel(),
             aliases: [],
-            visibility: p.visibility === "private" ? "private" : "public",
+            visibility: getVisibility(p),
             ...makeOwnerFields()
           }, { merge: true });
         });
@@ -1148,6 +1150,7 @@
 
     function subscribePages() {
       if (unsubscribePages) unsubscribePages();
+      const generation = authGeneration;
 
       const pagesRef = collection(db, "pages");
 
@@ -1159,19 +1162,20 @@
           orderBy("updatedAt", "desc")
         );
 
-      unsubscribePages = onSnapshot(q, async (snapshot) => {
-        if (snapshot.empty && canEdit) {
-          await ensureSeedPages();
-          return;
-        }
-
-        pages = snapshot.docs.map((d) => normalizePageDoc(d.id, d.data()));
+      unsubscribePages = onSnapshot(q, (snapshot) => {
+        // 이전 로그인 상태에서 시작된 구독의 응답은 화면에 반영하지 않는다.
+        if (generation !== authGeneration) return;
+        pages = snapshot.docs.map((d) => normalizePageDoc(d.id, d.data()))
+          .filter(p => canEdit || getVisibility(p) === "public");
         pagesReady = true;
         buildList();
         route();
       }, (error) => {
+        if (generation !== authGeneration) return;
         console.error(error);
+        pages = [];
         pagesReady = true;
+        buildList();
 
         const msg =
           error?.code === "permission-denied"
@@ -1180,32 +1184,12 @@
               ? "공개 문서 쿼리에 필요한 Firestore 인덱스가 아직 없거나 빌드 중이야."
               : `문서를 불러오는 중 오류가 났어: ${error?.message || error?.code || "unknown error"}`;
 
-        viewEl.innerHTML = `<p class="muted">${msg}</p>`;
+        viewEl.innerHTML = `<p class="muted">${escapeHtml(msg)}</p>`;
       });
     }
 
-    async function backfillVisibilityToPublic() {
-      if (!canEdit) return;
-
-      const snap = await getDocs(collection(db, "pages"));
-      const batch = writeBatch(db);
-      let count = 0;
-
-      snap.forEach((docSnap) => {
-        const data = docSnap.data();
-        if (!("visibility" in data)) {
-          batch.set(docSnap.ref, { visibility: "public" }, { merge: true });
-          count++;
-        }
-      });
-
-      if (count > 0) {
-        await batch.commit();
-        console.log(`visibility 없는 문서 ${count}개를 public으로 채웠어.`);
-      } else {
-        console.log("visibility 없는 문서가 없어서 아무것도 안 바꿨어.");
-      }
-    }
+    // 보안: 예전 visibility 자동 공개 보정 함수는 삭제했다.
+    // 기존 문서의 공개 상태는 로그인 시 자동으로 수정하지 않는다.
 
     function loadAll() {
       subscribePages();
@@ -1219,30 +1203,39 @@
 
     async function initFirebase() {
       onAuthStateChanged(auth, async (user) => {
-        if (user && !isOwnerUser(user)) {
+        const generation = ++authGeneration;
+
+        // 계정이 변경되거나 로그아웃하면 이전 구독 및 사적 데이터 캐시를 정리한다.
+        if (unsubscribePages) unsubscribePages();
+        unsubscribePages = null;
+        pages = [];
+        revisions = Object.create(null);
+        pagesReady = false;
+        currentUser = user || null;
+        canEdit = isOwnerUser(user);
+        buildList();
+        updateAuthUI();
+
+        if (user && !canEdit) {
           alert("이 구글 계정은 편집 권한이 없어. 오너 계정으로 다시 로그인해줘.");
-          await signOut(auth);
-          currentUser = null;
-          canEdit = false;
-          updateAuthUI();
-          loadAll();
+          try {
+            await signOut(auth);
+          } catch (error) {
+            console.error(error);
+            if (generation === authGeneration) loadAll();
+          }
           return;
         }
-
-        currentUser = user || null;
-        canEdit = !!currentUser && isOwnerUser(currentUser);
-        updateAuthUI();
 
         if (canEdit) {
           try {
             await ensureSeedPages();
-            await backfillVisibilityToPublic();
           } catch (error) {
             console.error(error);
           }
         }
 
-        loadAll();
+        if (generation === authGeneration) loadAll();
       });
     }
 
@@ -2129,12 +2122,16 @@
 
 
     async function fetchRevisions(pageId) {
+      // 히스토리는 관리자만 요청할 수 있다. 서버 규칙에서도 동일하게 제한한다.
+      if (!canEdit) return [];
+      const generation = authGeneration;
       const q = query(
         collection(db, "pages", pageId, "revisions"),
         orderBy("savedAt", "desc"),
         limit(MAX_REVISIONS)
       );
       const snap = await getDocs(q);
+      if (!canEdit || generation !== authGeneration) return [];
       const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       revisions[pageId] = rows;
       return rows;
@@ -2150,7 +2147,7 @@
       await batch.commit();
     }
 
-    async function addRevision(pageId, { title, content, savedBy, savedAt, note }) {
+    async function addRevision(pageId, { title, content, savedBy, savedAt, note, visibility }) {
       if (!canEdit) throw new Error("로그인해야 히스토리를 저장할 수 있어.");
 
       const ref = doc(collection(db, "pages", pageId, "revisions"));
@@ -2158,7 +2155,9 @@
         id: ref.id,
         title,
         content,
-        visibility: pages.find(p => p.id === pageId)?.visibility || "public",
+        // 저장 직후 목록 구독이 아직 갱신되지 않았을 수 있으므로
+        // 호출부에서 실제로 저장한 공개 상태를 명시적으로 전달받는다.
+        visibility: getVisibility({ visibility }),
         savedBy: savedBy || getActorLabel(),
         savedAt: Number(savedAt || Date.now()),
         note: note || ""
@@ -2234,6 +2233,7 @@
 
 
     function route() {
+      routeGeneration++;
       if (!pagesReady) {
         viewEl.innerHTML = `<p class="muted">불러오는 중...</p>`;
         return;
@@ -2318,7 +2318,7 @@
           <div class="tools-row">
             <button class="tool-link" type="button" id="go-btn">이동</button>
             <button class="tool-link" type="button" id="stay-btn">여기 머물기</button>
-            <button class="tool-link" type="button" id="history-direct-btn">히스토리</button>
+            ${canEdit ? `<button class="tool-link" type="button" id="history-direct-btn">히스토리</button>` : ""}
           </div>`;
 
         const timer = setTimeout(() => {
@@ -2330,7 +2330,7 @@
           location.hash = `#/page/${redirect.targetId}`;
         });
         document.getElementById("stay-btn").addEventListener("click", () => clearTimeout(timer));
-        document.getElementById("history-direct-btn").addEventListener("click", () => {
+        document.getElementById("history-direct-btn")?.addEventListener("click", () => {
           clearTimeout(timer);
           location.hash = `#/history/${pageId}`;
         });
@@ -2353,7 +2353,7 @@
       const pageToolsRow = `
         <div class="tools-row page-top-tools">
           <button class="tool-link" type="button" id="edit-btn">편집</button>
-          <button class="tool-link" type="button" id="history-btn">히스토리</button>
+          ${canEdit ? `<button class="tool-link" type="button" id="history-btn">히스토리</button>` : ""}
           ${canEdit ? `<button class="tool-link" type="button" id="delete-btn">문서 삭제</button>` : ""}
         </div>`;
 
@@ -2372,7 +2372,7 @@
         if (!canEdit) return alert("편집하려면 로그인해야 해.");
         location.hash = `#/edit/${pageId}`;
       });
-      document.getElementById("history-btn").addEventListener("click", () => {
+      document.getElementById("history-btn")?.addEventListener("click", () => {
         location.hash = `#/history/${pageId}`;
       });
       document.getElementById("delete-btn")?.addEventListener("click", () => deletePageCompletely(pageId));
@@ -2485,7 +2485,7 @@
     async function renderHistory(pageId) {
       const page = pages.find(p => p.id === pageId);
 
-      if (!page || !canReadPage(page)) {
+      if (!canEdit || !page || !canReadPage(page)) {
         viewEl.innerHTML = `
           <h2 class="page-title">히스토리</h2>
           <p>이 문서의 히스토리를 볼 수 없어.</p>
@@ -2495,7 +2495,21 @@
         return;
       }
 
-      const rows = await fetchRevisions(pageId);
+      const generation = authGeneration;
+      const viewGeneration = routeGeneration;
+      const hash = location.hash;
+      let rows;
+      try {
+        rows = await fetchRevisions(pageId);
+      } catch (error) {
+        if (canEdit && generation === authGeneration && viewGeneration === routeGeneration && hash === location.hash) {
+          viewEl.textContent = "히스토리를 불러오지 못했어. 다시 시도해줘.";
+        }
+        console.error(error);
+        return;
+      }
+      // 로그아웃 또는 화면 이동 이후 도착한 사적 기록은 표시하지 않는다.
+      if (!canEdit || generation !== authGeneration || viewGeneration !== routeGeneration || hash !== location.hash) return;
       viewEl.innerHTML = `
         <h2 class="page-title">히스토리</h2>
         <p class="muted">
@@ -2518,22 +2532,38 @@
           </ul>` : `<p>아직 기록이 없어.</p>`}
 
         <div class="tools-row">
-          <button class="tool-link" type="button" onclick="location.hash='#/page/${escapeHtml(pageId)}'">문서로</button>
+          <button class="tool-link" type="button" id="history-page-btn">문서로</button>
         </div>`;
+      document.getElementById("history-page-btn")?.addEventListener("click", () => {
+        location.hash = `#/page/${pageId}`;
+      });
     }
 
 
     async function renderRevision(pageId, revId) {
       const page = pages.find(p => p.id === pageId);
 
-      if (!page || !canReadPage(page)) {
+      if (!canEdit || !page || !canReadPage(page)) {
         viewEl.innerHTML = `
           <h2 class="page-title">리비전 없음</h2>
           <p>이 문서의 리비전을 볼 수 없어.</p>`;
         return;
       }
 
-      const pageRevs = revisions[pageId]?.length ? revisions[pageId] : await fetchRevisions(pageId);
+      const generation = authGeneration;
+      const viewGeneration = routeGeneration;
+      const hash = location.hash;
+      let pageRevs;
+      try {
+        pageRevs = revisions[pageId]?.length ? revisions[pageId] : await fetchRevisions(pageId);
+      } catch (error) {
+        if (canEdit && generation === authGeneration && viewGeneration === routeGeneration && hash === location.hash) {
+          viewEl.textContent = "리비전을 불러오지 못했어. 다시 시도해줘.";
+        }
+        console.error(error);
+        return;
+      }
+      if (!canEdit || generation !== authGeneration || viewGeneration !== routeGeneration || hash !== location.hash) return;
       const r = pageRevs.find(rv => rv.id === revId);
 
       if (!r) {
@@ -2547,29 +2577,38 @@
           <span>${escapeHtml(formatDate(r.savedAt))}</span>
           ${r.savedBy ? `<span>·</span><span>${escapeHtml(r.savedBy)}</span>` : ""}
           ${r.note ? `<span>·</span><span>${escapeHtml(r.note)}</span>` : ""}
-          ${r.visibility ? `<span>·</span><span>${escapeHtml(r.visibility === "private" ? "비공개" : "공개")}</span>` : ""}
+          ${r.visibility ? `<span>·</span><span>${escapeHtml(getVisibility(r) === "private" ? "비공개" : "공개")}</span>` : ""}
         </div>
 
         <div class="doc">${renderWiki(String(r.content || ""))}</div>
 
         <div class="tools-row">
-          <button class="tool-link" type="button" onclick="location.hash='#/history/${escapeHtml(pageId)}'">히스토리로</button>
-          <button class="tool-link" type="button" onclick="location.hash='#/page/${escapeHtml(pageId)}'">문서로</button>
+          <button class="tool-link" type="button" id="revision-history-btn">히스토리로</button>
+          <button class="tool-link" type="button" id="history-page-btn">문서로</button>
           ${canEdit ? `<button class="tool-link" type="button" id="revert-btn">이 버전으로 되돌리기</button>` : ""}
         </div>`;
 
+      document.getElementById("history-page-btn")?.addEventListener("click", () => {
+        location.hash = `#/page/${pageId}`;
+      });
+      document.getElementById("revision-history-btn")?.addEventListener("click", () => {
+        location.hash = `#/history/${pageId}`;
+      });
+
       if (canEdit) {
         document.getElementById("revert-btn")?.addEventListener("click", async () => {
-          if (!confirm("현재 문서를 이 리비전으로 되돌릴까? (되돌리기도 히스토리에 기록됨)")) return;
+          if (!canEdit || generation !== authGeneration) return;
+          if (!confirm("이 리비전으로 되돌릴까? 복원한 문서는 비공개로 저장돼. 공개하려면 내용을 확인한 뒤 편집 화면에서 공개로 바꿔줘.")) return;
 
           const current = pages.find(p => p.id === pageId) || (await getDoc(doc(db, "pages", pageId))).data();
-          if (!current) return;
+          if (!current || !canEdit || generation !== authGeneration) return;
 
           const now = Date.now();
           await setDoc(doc(db, "pages", pageId), {
             ...normalizePageDoc(pageId, current),
             content: String(r.content || ""),
-            visibility: r.visibility === "private" ? "private" : "public",
+            // 옛 글의 내용이 의도치 않게 공개되지 않도록 복원은 항상 비공개.
+            visibility: "private",
             updatedAt: now,
             updatedBy: getActorLabel(),
             ...makeOwnerFields()
@@ -2580,6 +2619,7 @@
             content: String(r.content || ""),
             savedBy: getActorLabel(),
             savedAt: now,
+            visibility: "private",
             note: `revert:${revId}`
           });
 
@@ -2603,7 +2643,7 @@
       const destExists = !!dest;
       const actor = getActorLabel();
 
-      const finalVisibility = visibility === "private" ? "private" : "public";
+      const finalVisibility = getVisibility({ visibility });
 
       if (!isEdit && destExists) throw new Error("같은 제목(슬러그)의 문서가 이미 있어.");
 
@@ -2625,7 +2665,7 @@
           updatedBy: actor
         });
         await batch.commit();
-        await addRevision(oldId, { title, content, savedBy: actor, savedAt: now, note: "edit" });
+        await addRevision(oldId, { title, content, savedBy: actor, savedAt: now, visibility: finalVisibility, note: "edit" });
         return oldId;
       }
 
@@ -2636,6 +2676,7 @@
           content: String(dest.content || ""),
           savedBy: actor,
           savedAt: now,
+          visibility: getVisibility(dest),
           note: `backup-before-overwrite-from:${oldId}`
         });
 
@@ -2657,19 +2698,20 @@ redirect: true
         queueUpsertPage(oldId, {
           title: prev?.title || oldId,
           content: rContent,
-          visibility: prev?.visibility === "private" ? "private" : finalVisibility,
+          visibility: getVisibility(prev) === "private" ? "private" : finalVisibility,
           updatedAt: now,
           updatedBy: actor,
           aliases: prevAliases
         });
 
         await batch.commit();
-        await addRevision(newId, { title, content, savedBy: actor, savedAt: now, note: `overwrite-from:${oldId}` });
+        await addRevision(newId, { title, content, savedBy: actor, savedAt: now, visibility: finalVisibility, note: `overwrite-from:${oldId}` });
         await addRevision(oldId, {
           title: prev?.title || oldId,
           content: rContent,
           savedBy: actor,
           savedAt: now,
+          visibility: getVisibility(prev) === "private" ? "private" : finalVisibility,
           note: `redirect-to:${newId}`
         });
         return newId;
@@ -2694,7 +2736,7 @@ redirect: true
         queueUpsertPage(oldId, {
           title: prev?.title || oldId,
           content: rContent,
-          visibility: prev?.visibility === "private" ? "private" : finalVisibility,
+          visibility: getVisibility(prev) === "private" ? "private" : finalVisibility,
           updatedAt: now,
           updatedBy: actor,
           aliases: prevAliases
@@ -2702,7 +2744,7 @@ redirect: true
       }
 
       await batch.commit();
-      await addRevision(newId, { title, content, savedBy: actor, savedAt: now, note: isEdit ? `rename-from:${oldId}` : "new" });
+      await addRevision(newId, { title, content, savedBy: actor, savedAt: now, visibility: finalVisibility, note: isEdit ? `rename-from:${oldId}` : "new" });
 
       if (isEdit && oldId && oldId !== newId) {
         const rContent = `---
@@ -2714,6 +2756,7 @@ redirect: true
           content: rContent,
           savedBy: actor,
           savedAt: now,
+          visibility: getVisibility(prev) === "private" ? "private" : finalVisibility,
           note: `redirect-to:${newId}`
         });
       }
