@@ -198,7 +198,8 @@ topLogo?.addEventListener('click', () => showMainPage('portfolio', 'smooth'));
 aboutBtn?.addEventListener('click', () => showMainPage('top', 'smooth'));
 
 cvBtn?.addEventListener('click', () => showPage(cvPage));
-contactBtn?.addEventListener('click', () => window.open('note.html', '_blank'));
+// 새 창이 기존 포트폴리오 창의 window.opener에 접근하지 못하도록 차단한다.
+contactBtn?.addEventListener('click', () => window.open('note.html', '_blank', 'noopener,noreferrer'));
 
 
 function updateDetailNavButtons() {
@@ -849,7 +850,9 @@ function showProjectDetail(projectId) {
     else { detailClientEl.textContent = ''; detailClientContainer.style.display = 'none'; }
   }
 
-  detailDescriptionEl && (detailDescriptionEl.innerHTML = project.description || '');
+  // 프로젝트 설명은 HTML이 아닌 일반 텍스트로 출력한다.
+  // 태그처럼 보이는 문자열도 실행되지 않고 글자 그대로 표시된다.
+  detailDescriptionEl && (detailDescriptionEl.textContent = project.description || '');
 
   const images = project.images || [];
   detailMainImageEl && (detailMainImageEl.innerHTML = '');
