@@ -1385,12 +1385,17 @@
       if (!raw) return "";
 
       const filePathMatch = raw.match(/drive\.google\.com\/file\/d\/([^/]+)/i);
-      if (filePathMatch) return decodeURIComponent(filePathMatch[1]);
+      if (filePathMatch) return decodeWikiComponent(filePathMatch[1]);
 
       const queryIdMatch = raw.match(/[?&]id=([^&]+)/i);
-      if (queryIdMatch) return decodeURIComponent(queryIdMatch[1]);
+      if (queryIdMatch) return decodeWikiComponent(queryIdMatch[1]);
 
       return "";
+    }
+
+    // 손상된 퍼센트 인코딩이 글 전체의 렌더링을 중단시키지 않게 한다.
+    function decodeWikiComponent(value) {
+      try { return decodeURIComponent(value); } catch { return String(value); }
     }
 
     function normalizeImageSrc(rawUrl) {
@@ -1414,15 +1419,30 @@
       return url;
     }
 
+    /* 보안: 확장자만 검사하면 실행 가능한 URL 스킴도 이미지로 오인할 수 있다.
+       실제 URL 파서로 프로토콜을 확인한다. 웹에서는 HTTP(S) 및 그에 해당하는
+       상대 주소만 허용한다. 파일로 직접 열었을 때에는 로컬 상대 경로도 유지한다. */
+    function isSafeWikiUrl(rawUrl, httpsOnly = false) {
+      const raw = String(rawUrl || "").trim();
+      if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return false;
+      try {
+        const url = new URL(raw, document.baseURI);
+        if (httpsOnly) return url.protocol === "https:" && !url.username && !url.password;
+        if (url.protocol === "https:" || url.protocol === "http:") return !url.username && !url.password;
+        // file://로 여는 로컬 미리보기에서도 기존 상대 이미지 경로가 작동하게 한다.
+        return location.protocol === "file:" && url.protocol === "file:"
+          && !/^[a-z][a-z\d+.-]*:/i.test(raw) && !/^[\\/]{2}/.test(raw);
+      } catch { return false; }
+    }
+
     function isAllowedImageUrl(rawUrl) {
       const url = String(rawUrl || "").trim();
-      if (!url) return false;
-
+      if (!isSafeWikiUrl(url)) return false;
       if (/^https?:\/\//i.test(url)) return true;
       if (/^(\/|\.\/|\.\.\/)/.test(url)) return true;
-
       return /^[^<>"']+\.(png|jpe?g|gif|webp|svg|avif)(\?[^<>"']*)?(#[^<>"']*)?$/i.test(url);
     }
+
 
     function sanitizeImageWidth(value) {
       const raw = String(value || "").trim();
@@ -1481,15 +1501,50 @@
         .replaceAll('"', "&quot;");
     }
 
+    // renderInline의 입력은 한 번 HTML 이스케이프되어 있다. 캡처한 값을
+    // 속성이나 표시 문자열로 다시 만들 때에만 그 한 단계를 되돌린다.
+    // 임의의 HTML 엔티티를 해석하거나 HTML로 실행하지 않는다.
+    function decodeWikiEscapes(value) {
+      const map = { amp: "&", lt: "<", gt: ">", quot: '"' };
+      return String(value || "").replace(/&(amp|lt|gt|quot);/g, (_, name) => map[name]);
+    }
+
     function normalizeSmartQuotes(s) {
       return String(s || "").replace(/[\u2018\u2019]/g, "'");
     }
 
+    /* 보안 패치 (2026-12-14): HTML 주석은 문서 표시용 문법으로만 제거한다.
+       CodeQL js/bad-tag-filter가 지적한 두 종류의 종료 기호를 모두 처리한다.
+       정규표현식으로 HTML 자체를 안전하게 만드는 것이 아니다. 실제 브라우저에
+       삽입하기 전 renderSafeWikiInto()에서 허용 요소와 속성을 별도로 검증한다.
+       닫히지 않은 주석은 기존처럼 원문으로 남겨 두고 이후 escapeHtml로 표시한다. */
     function stripHtmlComments(value) {
-      const open = "<" + "!--";
-      const close = "--" + ">";
-      return String(value || "").replace(new RegExp(open + "[\\s\\S]*?" + close, "g"), "");
+      const text = String(value || "");
+      const parts = [];
+      let cursor = 0;
+      while (cursor < text.length) {
+        const open = text.indexOf("<!--", cursor);
+        if (open === -1) {
+          parts.push(text.slice(cursor));
+          break;
+        }
+        parts.push(text.slice(cursor, open));
+        const from = open + 4;
+        // 브라우저가 빈 주석으로 해석하는 짧은 종료 형태도 처리한다.
+        if (text.startsWith(">", from)) { cursor = from + 1; continue; }
+        if (text.startsWith("->", from)) { cursor = from + 2; continue; }
+        const normalEnd = text.indexOf("-->", from);
+        const alternateEnd = text.indexOf("--!>", from);
+        if (normalEnd === -1 && alternateEnd === -1) {
+          parts.push(text.slice(open));
+          break;
+        }
+        cursor = alternateEnd !== -1 && (normalEnd === -1 || alternateEnd < normalEnd)
+          ? alternateEnd + 4 : normalEnd + 3;
+      }
+      return parts.join("");
     }
+
 
     function parseFrontMatter(raw) {
       const text = String(raw || "");
@@ -1498,7 +1553,8 @@
       if (end === -1) return { meta: {}, body: text };
       const header = text.slice(4, end).trim();
       const body = text.slice(end + 5);
-      const meta = {};
+      // 임의의 메타데이터 키가 객체의 프로토타입에 영향을 주지 않도록 한다.
+      const meta = Object.create(null);
       header.split("\n").forEach(line => {
         const idx = line.indexOf(":");
         if (idx === -1) return;
@@ -1607,7 +1663,7 @@
     }
 
     function renderIframeEmbed(embed) {
-      if (!embed?.url) return "";
+      if (!embed?.url || !isSafeWikiUrl(embed.url, true)) return "";
 
       const safeUrl = escapeHtml(embed.url);
       const safeWidth = escapeHtml(embed.width || "100%");
@@ -1621,7 +1677,7 @@
             title="Embedded content"
             loading="lazy"
             referrerpolicy="strict-origin-when-cross-origin"
-            sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
+            sandbox="allow-scripts allow-popups allow-forms"
             allowfullscreen
             style="width:${safeWidth}; height:${safeHeight};"
           ></iframe>
@@ -1658,8 +1714,8 @@
       let t = escapeHtml(raw);
 
       t = t.replace(/\[(https?:\/\/[^\s\]]+)(?:\s+([^\]]+))?\]/g, (m, url, label) => {
-        const u = escapeHtml(url);
-        const l = escapeHtml((label || url).trim());
+        const u = escapeHtml(decodeWikiEscapes(url));
+        const l = escapeHtml(decodeWikiEscapes((label || url).trim()));
         return `<a href="${u}" target="_blank" rel="noopener noreferrer">${l}</a>`;
       });
 
@@ -1682,16 +1738,16 @@
         - 이미지 주소는 https:// 주소뿐 아니라 같은 폴더의 png, jpg, gif, webp, svg 파일명도 허용한다.
       */
       t = t.replace(/\[!\[([^\]]*)\]\(([^)]+)\)\]\((https?:\/\/[^)]+)\)/g, (m, alt, imgUrl, linkUrl) => {
-        const imageSpec = parseImageSpec(imgUrl);
+        const imageSpec = parseImageSpec(decodeWikiEscapes(imgUrl));
         const rawImgUrl = imageSpec.url;
-        const rawLinkUrl = String(linkUrl || "").trim();
+        const rawLinkUrl = decodeWikiEscapes(linkUrl).trim();
 
         if (!isAllowedImageUrl(rawImgUrl)) return m;
 
         const imageSrc = normalizeImageSrc(rawImgUrl);
         const su = escapeHtml(imageSrc);
         const href = escapeHtml(rawLinkUrl);
-        const sa = escapeHtml(alt || "");
+        const sa = escapeHtml(decodeWikiEscapes(alt));
         const widthStyle = makeImageWidthStyle(imageSpec.width);
 
         return `
@@ -1710,7 +1766,7 @@
         ![이미지 설명](https://example.com/image.png)
       */
       t = t.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (m, alt, url) => {
-        const imageSpec = parseImageSpec(url);
+        const imageSpec = parseImageSpec(decodeWikiEscapes(url));
         const rawUrl = imageSpec.url;
 
         if (!isAllowedImageUrl(rawUrl)) return m;
@@ -1718,7 +1774,7 @@
         const imageSrc = normalizeImageSrc(rawUrl);
         const su = escapeHtml(imageSrc);
         const href = escapeHtml(rawUrl);
-        const sa = escapeHtml(alt || "");
+        const sa = escapeHtml(decodeWikiEscapes(alt));
         const widthStyle = makeImageWidthStyle(imageSpec.width);
 
         return `
@@ -1731,14 +1787,14 @@
       });
 
       t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, (m, label, url) => {
-        return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`;
+        return `<a href="${escapeHtml(decodeWikiEscapes(url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(decodeWikiEscapes(label))}</a>`;
       });
 
       t = t.replace(/\[\[(?:Image|File|파일|이미지):(https?:\/\/[^\]|]+|[^\]|]+\.(?:png|jpe?g|gif|webp|svg|avif))(?:\|([^\]]+))?\]\]/gi, (m, url, cap) => {
-        const rawUrl = String(url || "").trim();
+        const rawUrl = decodeWikiEscapes(url).trim();
         if (!isAllowedImageUrl(rawUrl)) return m;
 
-        const optionText = String(cap || "");
+        const optionText = decodeWikiEscapes(cap);
         const widthMatch = optionText.match(/(?:^|\|)\s*width\s*:\s*([^|\s]+)\s*/i);
         const widthStyle = makeImageWidthStyle(widthMatch?.[1] || "");
         const captionText = optionText
@@ -1762,7 +1818,7 @@
       });
 
       t = t.replace(/\[\[([^\]]+)\]\]/g, (m, inner) => {
-        const raw2 = (inner || "").trim();
+        const raw2 = decodeWikiEscapes(inner).trim();
         if (raw2.includes("|")) {
           const [targetRaw, labelRaw] = raw2.split("|");
           const target = (targetRaw || "").trim();
@@ -1779,9 +1835,19 @@
         return `<sup class="ref" id="refback-${num}"><button type="button" class="footnote-link" data-footnote-target="ref-${num}" aria-label="각주 ${num}번으로 이동">[${num}]</button></sup>`;
       });
 
-      t = t.replace(/(^|[\s>])(https?:\/\/[^\s<]+)/g,
-        (m, lead, url) => `${lead}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`
-      );
+      // 자동 링크는 이미 만들어진 HTML 태그나 링크 내부를 다시 처리하지 않는다.
+      // 이전에는 링크의 표시 문자열까지 다시 링크로 만들어 중첩 태그가 생길 수 있었다.
+      let anchorDepth = 0;
+      t = t.split(/(<[^>]*>)/g).map((part, index) => {
+        if (index % 2) {
+          if (/^<a(?:\s|>)/i.test(part)) anchorDepth++;
+          if (/^<\/a\s*>/i.test(part)) anchorDepth = Math.max(0, anchorDepth - 1);
+          return part;
+        }
+        if (anchorDepth) return part;
+        return part.replace(/(^|\s)(https?:\/\/[^\s<]+)/g,
+          (m, lead, url) => `${lead}<a href="${escapeHtml(decodeWikiEscapes(url))}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+      }).join("");
 
       t = t.replace(/\{\{CODE:(\d+)\}\}/g, (m, idxStr) => {
         return `<code class="inline-code">${escapeHtml(codes[Number(idxStr)] ?? "")}</code>`;
@@ -2089,7 +2155,7 @@
 
           const hs = line.trim().match(/^\{\{HIDE_START:(.+)\}\}$/);
           if (hs) {
-            const title = decodeURIComponent(hs[1] || "");
+            const title = decodeWikiComponent(hs[1] || "");
             i++;
             const inner = [];
             let depth = 1;
@@ -2242,6 +2308,95 @@
       return renderFromLines(lines);
     }
 
+
+    /* 보안 패치: 최종 문서 렌더링의 안전 경계.
+       기존 위키 렌더러가 만든 HTML은 그대로 신뢰하지 않는다. <template>은
+       내용을 비활성 DOM으로 파싱한다. 그 안에서 이 사이트가 실제로 사용하는
+       요소/속성만 새 DOM으로 복사한다. 원본 노드나 HTML 문자열을 삽입하지 않으므로
+       이벤트 속성, script, SVG/MathML, srcdoc, 임의 CSS 등의 실행을 막는다.
+       일반 문서와 과거 리비전 화면 모두 이 함수를 사용한다.
+       외부 라이브러리를 추가하지 않아 기존 단일 HTML 구조를 유지한다. */
+    function renderSafeWikiInto(target, body) {
+      if (!target) return;
+      const template = document.createElement("template");
+      template.innerHTML = renderWiki(body);
+      const allowedTags = new Set([
+        "p", "br", "hr", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
+        "blockquote", "strong", "em", "pre", "code", "a", "figure", "img",
+        "figcaption", "div", "details", "summary", "sup", "button", "table",
+        "thead", "tbody", "tr", "th", "td", "iframe"
+      ]);
+      const allowedClasses = new Set([
+        "blank-line", "quote-blank-line", "muted", "code-block", "inline-code",
+        "wiki-figure", "wiki-img-link", "wiki-img", "wiki-caption", "mw-hide",
+        "mw-hide-body", "ref", "footnote-link", "reflist", "wiki-table-wrap",
+        "wiki-table", "wiki-embed", "wiki-embed-frame"
+      ]);
+      function copySafe(node, parent) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          parent.appendChild(document.createTextNode(node.nodeValue));
+          return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE || node.namespaceURI !== "http://www.w3.org/1999/xhtml") return;
+        const tag = node.localName;
+        if (!allowedTags.has(tag)) return;
+        const el = document.createElement(tag);
+        const classes = Array.from(node.classList).filter(name => allowedClasses.has(name));
+        if (classes.length) el.className = classes.join(" ");
+        // 각주에 필요한 ID만 허용: 편집/삭제 등 사이트 UI의 ID와 충돌하지 않게 한다.
+        if ((tag === "li" && /^ref-\d+$/.test(node.id)) ||
+            (tag === "sup" && /^refback-\d+$/.test(node.id))) el.id = node.id;
+        if (node.getAttribute("aria-hidden") === "true") el.setAttribute("aria-hidden", "true");
+        if (tag === "a") {
+          const href = node.getAttribute("href");
+          if (href && isSafeWikiUrl(href)) {
+            el.setAttribute("href", href);
+            if (node.getAttribute("target") === "_blank") {
+              el.target = "_blank";
+              el.rel = "noopener noreferrer";
+            }
+          }
+        } else if (tag === "img") {
+          const src = node.getAttribute("src");
+          if (!src || !isSafeWikiUrl(src)) return;
+          el.alt = node.getAttribute("alt") || "";
+          el.loading = "lazy";
+          const width = sanitizeImageWidth(node.style.width);
+          if (width) el.style.width = width;
+          el.setAttribute("src", src);
+        } else if (tag === "iframe") {
+          const src = node.getAttribute("src");
+          if (!src || !isSafeWikiUrl(src, true)) return;
+          // sandbox에 allow-same-origin을 주지 않아 같은 출처로 리디렉션되더라도
+          // iframe 스크립트가 부모의 DOM이나 로그인 상태에 접근할 수 없게 한다.
+          // 원래 허용했던 스크립트·팝업·폼·전체화면은 유지한다.
+          el.setAttribute("sandbox", "allow-scripts allow-popups allow-forms");
+          el.setAttribute("allowfullscreen", "");
+          el.title = "Embedded content";
+          el.loading = "lazy";
+          el.referrerPolicy = "strict-origin-when-cross-origin";
+          el.style.width = sanitizeEmbedSize(node.style.width, "100%");
+          el.style.height = sanitizeEmbedSize(node.style.height, "560px");
+          el.setAttribute("src", src);
+        } else if (tag === "button") {
+          const footnote = node.getAttribute("data-footnote-target") || "";
+          if (!/^ref(?:back)?-\d+$/.test(footnote) || !classes.includes("footnote-link")) return;
+          el.type = "button";
+          el.setAttribute("data-footnote-target", footnote);
+          const label = node.getAttribute("aria-label");
+          if (label) el.setAttribute("aria-label", label);
+        } else if (tag === "th" || tag === "td") {
+          const align = node.style.textAlign;
+          if (["left", "center", "right"].includes(align)) el.style.textAlign = align;
+        }
+        // 허용된 속성만 직접 설정한다. 원래 노드의 나머지 속성은 복사하지 않는다.
+        for (const child of node.childNodes) copySafe(child, el);
+        parent.appendChild(el);
+      }
+      const fragment = document.createDocumentFragment();
+      for (const child of template.content.childNodes) copySafe(child, fragment);
+      target.replaceChildren(fragment);
+    }
 
     async function fetchRevisions(pageId) {
       // 히스토리는 관리자만 요청할 수 있다. 서버 규칙에서도 동일하게 제한한다.
@@ -2488,7 +2643,10 @@
 
         <hr />
 
-        <div class="doc">${renderWiki(body)}</div>`;
+        <div class="doc"></div>`;
+
+      // 문서의 HTML은 UI 템플릿과 분리하고, 안전한 DOM으로만 삽입한다.
+      renderSafeWikiInto(viewEl.querySelector(".doc"), body);
 
       document.getElementById("edit-btn").addEventListener("click", () => {
         if (!canEdit) return showAlert("편집하려면 로그인해야 해.");
@@ -2702,7 +2860,7 @@
           ${r.visibility ? `<span>·</span><span>${escapeHtml(getVisibility(r) === "private" ? "비공개" : "공개")}</span>` : ""}
         </div>
 
-        <div class="doc">${renderWiki(String(r.content || ""))}</div>
+        <div class="doc"></div>
 
         <div class="tools-row">
           <button class="tool-link" type="button" id="revision-history-btn">히스토리로</button>
@@ -2713,6 +2871,8 @@
       document.getElementById("history-page-btn")?.addEventListener("click", () => {
         location.hash = `#/page/${pageId}`;
       });
+      // 과거 리비전에도 현재 문서와 같은 보안 경계를 적용한다.
+      renderSafeWikiInto(viewEl.querySelector(".doc"), String(r.content || ""));
       document.getElementById("revision-history-btn")?.addEventListener("click", () => {
         location.hash = `#/history/${pageId}`;
       });
