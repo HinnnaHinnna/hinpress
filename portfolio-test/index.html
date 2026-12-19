@@ -5,6 +5,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>hinPress — 연동 테스트</title>
+  <!-- 외부 스크립트 및 이미지 출처를 제한한다. 기존 폰트 CDN과 동적 스타일은 유지한다. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' https://cdn.jsdelivr.net; img-src 'self' https://wiki.hinpress.xyz; connect-src https://wiki.hinpress.xyz; base-uri 'none'; form-action 'none'; object-src 'none'" />
+  <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex,nofollow" />
 
   <link rel="stylesheet" href="style.css" />

@@ -6,7 +6,17 @@
     if (!r.ok) throw new Error('API ' + r.status);
     const data = await r.json();
     if (!Array.isArray(data.projects)) throw new Error('Invalid data');
-    window.projects = data.projects;
+    // API에서 허용한 이미지 주소와 데이터 형식만 화면에 전달한다.
+    const imageURL = value => typeof value === 'string' && /^https:\/\/wiki\.hinpress\.xyz\/portfolio\/index\.php\?public_image=[1-9][0-9]{0,18}$/.test(value) ? value : '';
+    const fields = ['title','subtitle','year','specs','size','client','category','description'];
+    window.projects = data.projects.map(project => {
+      if (!project || !Number.isSafeInteger(project.id) || project.id < 1 || !Array.isArray(project.images)) throw new Error('Invalid project');
+      const clean = {id: project.id, mainImageSize: ['s','m','l'].includes(project.mainImageSize) ? project.mainImageSize : 'm'};
+      for (const key of fields) clean[key] = typeof project[key] === 'string' ? project[key] : '';
+      // 대표 이미지의 빈 자리는 보존하고 상세 이미지의 배치도 유지한다.
+      clean.images = [imageURL(project.images[0]), ...project.images.slice(1).map(item => ({src: imageURL(item?.src), span: item?.span === 2 ? 2 : 1}))];
+      return clean;
+    });
     const script = document.createElement('script');
     script.src = 'script.js';
     script.onerror = () => showError();
