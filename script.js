@@ -48,41 +48,14 @@ function getImageSrc(item) {
   return '';
 }
 
-function buildFallbackCandidates(src) {
-  if (!src) return [];
-  const [path, query] = src.split('?');
-  const q = query ? `?${query}` : '';
-  const m = path.match(/^(.*)\.([^.\/]+)$/);
-  if (!m) return [src];
-  const base = m[1];
-  const ext = (m[2] || '').toLowerCase();
-
-  const map = { jpg: ['gif', 'png'], jpeg: ['gif', 'png'], gif: ['jpg', 'png'], png: ['gif', 'jpg'], webp: ['gif', 'jpg'] };
-  const alts = map[ext] || ['gif', 'jpg'];
-  const candidates = [`${base}.${ext}${q}`, ...alts.map(e => `${base}.${e}${q}`)];
-  return [...new Set(candidates)].slice(0, 3);
-}
-
+// 공개 API 이미지 주소만 허용한다. 기존 정적 파일로 우회하지 않는다.
 function setImageSrcWithFallback(imgEl, src) {
   if (!imgEl) return;
-  const attempts = buildFallbackCandidates(src);
-  if (!attempts.length) { imgEl.removeAttribute('src'); return; }
-
-  imgEl.dataset.srcAttempts = JSON.stringify(attempts);
-  imgEl.dataset.srcAttemptIndex = '0';
-  imgEl.src = attempts[0];
-
-  imgEl.onerror = () => {
-    const list = JSON.parse(imgEl.dataset.srcAttempts || '[]');
-    let i = parseInt(imgEl.dataset.srcAttemptIndex || '0', 10);
-    i += 1;
-    if (i < list.length) {
-      imgEl.dataset.srcAttemptIndex = String(i);
-      imgEl.src = list[i];
-      return;
-    }
-    imgEl.onerror = null;
-  };
+  if (typeof src !== 'string' || !/^https:\/\/wiki\.hinpress\.xyz\/portfolio\/index\.php\?public_image=[1-9][0-9]{0,18}$/.test(src)) {
+    imgEl.removeAttribute('src');
+    return;
+  }
+  imgEl.src = src;
 }
 
 function clamp(n, min, max) { return Math.max(min, Math.min(max, n)); }
@@ -199,7 +172,7 @@ aboutBtn?.addEventListener('click', () => showMainPage('top', 'smooth'));
 
 cvBtn?.addEventListener('click', () => showPage(cvPage));
 // 새 창이 기존 포트폴리오 창의 window.opener에 접근하지 못하도록 차단한다.
-contactBtn?.addEventListener('click', () => window.open('note.html', '_blank', 'noopener,noreferrer'));
+contactBtn?.addEventListener('click', () => window.open('./note.html', '_blank', 'noopener,noreferrer'));
 
 
 function updateDetailNavButtons() {
@@ -680,7 +653,7 @@ function shuffleArray(inputArray) {
 
 function createThumbnails(options = {}) {
   if (!thumbnailsContainer || !Array.isArray(projects)) return;
-  thumbnailsContainer.innerHTML = '';
+  thumbnailsContainer.replaceChildren();
 
   const list = (options.shuffle ?? false) ? shuffleArray(projects) : projects;
 
@@ -766,7 +739,7 @@ initStripDragGuard();
 
 function buildDetailBottomStrip() {
   if (!detailStripTrack || !Array.isArray(projects)) return;
-  detailStripTrack.innerHTML = '';
+  detailStripTrack.replaceChildren();
 
   projects.forEach(p => {
     const btn = document.createElement('button');
@@ -855,8 +828,8 @@ function showProjectDetail(projectId) {
   detailDescriptionEl && (detailDescriptionEl.textContent = project.description || '');
 
   const images = project.images || [];
-  detailMainImageEl && (detailMainImageEl.innerHTML = '');
-  detailImagesEl && (detailImagesEl.innerHTML = '');
+  detailMainImageEl && detailMainImageEl.replaceChildren();
+  detailImagesEl && detailImagesEl.replaceChildren();
 
   const mainSize = normalizeMainImageSize(project.mainImageSize);
 
